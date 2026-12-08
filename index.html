@@ -1,0 +1,313 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>CropShield | Real Sentinel-2 Multi-Spectral Satellite Crop Health Engine</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Outfit:wght@300;400;500;600;700;800&family=JetBrains+Mono:wght@400;500;700&display=swap" rel="stylesheet">
+    
+    <!-- Leaflet CSS & JS -->
+    <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" crossorigin="" />
+    <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" crossorigin=""></script>
+    
+    <!-- Chart.js for Multi-Band Time-Series -->
+    <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+    
+    <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+    <div class="app-container">
+        <!-- Top Navigation Header -->
+        <header class="app-header">
+            <div class="header-left">
+                <div class="logo">
+                    <span class="logo-icon">🛰️🌱</span>
+                    <div class="logo-text">
+                        <h1>CropShield <span>LIVE</span></h1>
+                        <span class="tagline">Real Sentinel-2 L2A Multi-Spectral Crop Health & Water Stress Sensing</span>
+                    </div>
+                </div>
+            </div>
+
+            <!-- Search Bar & Presets -->
+            <div class="header-center">
+                <div class="search-box">
+                    <input type="text" id="geo-search-input" placeholder="🔍 Search any farm/location (e.g., Ludhiana, Nashik, Des Moines)...">
+                    <button id="geo-search-btn" class="btn-icon" title="Search Location">Search</button>
+                </div>
+
+                <div class="preset-dropdown">
+                    <select id="region-select">
+                        <option value="punjab">📍 Punjab - Wheat Belt (Khanna)</option>
+                        <option value="maharashtra">📍 Maharashtra - Sugarcane (Sangli)</option>
+                        <option value="karnataka">📍 Karnataka - Coffee & Spice (Chikmagalur)</option>
+                        <option value="up">📍 Uttar Pradesh - Rice Paddy (Basti)</option>
+                    </select>
+                </div>
+            </div>
+
+            <div class="header-right">
+                <div class="status-badge" id="satellite-status">
+                    <span class="status-dot"></span>
+                    <span class="status-text" id="status-text-val">Sentinel-2 STAC Active</span>
+                </div>
+                <button class="btn btn-outline" id="print-report-btn">📄 Export Field Report</button>
+            </div>
+        </header>
+
+        <!-- Main Dashboard Workspace -->
+        <main class="workspace">
+            <!-- Left Panel: Interactive Map & Spectral Visualizer -->
+            <section class="map-panel">
+                <div class="panel-toolbar">
+                    <div class="layer-selector">
+                        <span class="toolbar-label">Spectral Layer:</span>
+                        <div class="btn-group">
+                            <button class="layer-btn active" data-layer="ndvi" title="Normalized Difference Vegetation Index">NDVI</button>
+                            <button class="layer-btn" data-layer="ndwi" title="Normalized Difference Water Index">NDWI (Water)</button>
+                            <button class="layer-btn" data-layer="ndre" title="Red Edge Chlorophyll">NDRE (Chlorophyll)</button>
+                            <button class="layer-btn" data-layer="savi" title="Soil Adjusted Index">SAVI</button>
+                            <button class="layer-btn" data-layer="rgb" title="Real Optical True Color">RGB Optical</button>
+                            <button class="layer-btn" data-layer="nir" title="False Color Infrared">NIR False</button>
+                        </div>
+                    </div>
+
+                    <div class="map-action-tools">
+                        <button id="draw-mode-btn" class="btn btn-sm btn-action">
+                            ✏️ Draw Custom Field
+                        </button>
+                        <button id="scan-field-btn" class="btn btn-sm btn-primary">
+                            🛰️ Refresh Satellite Scene
+                        </button>
+                        <button id="reset-field-btn" class="btn btn-sm btn-secondary" title="Center Map">
+                            🎯 Center
+                        </button>
+                    </div>
+                </div>
+
+                <!-- Layer Opacity & Telemetry Bar -->
+                <div class="layer-subbar">
+                    <div class="opacity-control">
+                        <span class="subbar-label">Layer Opacity:</span>
+                        <input type="range" id="layer-opacity-slider" min="0" max="100" value="85">
+                        <span id="opacity-val-text">85%</span>
+                    </div>
+
+                    <div class="scene-telemetry" id="scene-telemetry">
+                        <span class="telem-item">🛰️ <strong>Scene:</strong> <span id="telem-scene-id">Loading STAC...</span></span>
+                        <span class="telem-item">📅 <strong>Date:</strong> <span id="telem-date">-</span></span>
+                        <span class="telem-item">☁️ <strong>Cloud:</strong> <span id="telem-cloud">-</span></span>
+                    </div>
+                </div>
+
+                <!-- Leaflet Map Container -->
+                <div class="map-wrapper">
+                    <div id="satellite-map"></div>
+                    
+                    <!-- Real-Time Pixel Probe HUD Popup -->
+                    <div class="pixel-probe-hud" id="pixel-probe-hud" style="display: none;">
+                        <div class="probe-header">
+                            <span class="probe-title">🎯 Sentinel-2 BOA Reflectance</span>
+                            <span class="probe-coord" id="probe-coord">10m GSD</span>
+                        </div>
+                        <div class="probe-grid">
+                            <div class="probe-item"><span>NDVI:</span> <strong id="probe-ndvi">--</strong></div>
+                            <div class="probe-item"><span>NDWI:</span> <strong id="probe-ndwi">--</strong></div>
+                            <div class="probe-item"><span>B04 (Red):</span> <strong id="probe-b4">--</strong></div>
+                            <div class="probe-item"><span>B08 (NIR):</span> <strong id="probe-b8">--</strong></div>
+                            <div class="probe-item"><span>B11 (SWIR):</span> <strong id="probe-b11">--</strong></div>
+                            <div class="probe-item"><span>Status:</span> <span class="badge badge-success" id="probe-status">Healthy</span></div>
+                        </div>
+                    </div>
+
+                    <!-- Spectral Color Bar Legend -->
+                    <div class="legend-card" id="legend-card">
+                        <div class="legend-header">
+                            <span id="legend-title">NDVI Index Scale</span>
+                            <span class="legend-unit">[-0.1 to +1.0]</span>
+                        </div>
+                        <div class="legend-gradient" id="legend-gradient-bar"></div>
+                        <div class="legend-ticks">
+                            <span id="tick-low">-0.1 (Water/Bare)</span>
+                            <span id="tick-mid">0.40 (Moderate)</span>
+                            <span id="tick-high">0.90 (Dense Canopy)</span>
+                        </div>
+                    </div>
+
+                    <!-- Drawing Mode Instruction Toast -->
+                    <div class="draw-instruction-toast" id="draw-toast" style="display: none;">
+                        <span>📍 Click on map to add boundary points. Click first point or 'Finish' to complete polygon.</span>
+                        <button id="finish-draw-btn" class="btn btn-xs btn-primary">Finish Polygon</button>
+                        <button id="cancel-draw-btn" class="btn btn-xs btn-secondary">Cancel</button>
+                    </div>
+                </div>
+            </section>
+
+            <!-- Right Panel: Crop Analytics, Agro-Weather & AI Recommendations -->
+            <section class="analytics-panel">
+                <div class="panel-header">
+                    <div class="panel-title-group">
+                        <h2>Real Satellite Diagnostics</h2>
+                        <span class="crop-badge" id="crop-type-badge">Crop: Wheat (Rabi Season)</span>
+                    </div>
+                    <span class="coverage-pill" id="field-area-pill">14.2 Acres (~57,460 m²)</span>
+                </div>
+
+                <!-- Weather & Soil Conditions Bar -->
+                <div class="weather-bar" id="weather-bar">
+                    <div class="weather-item">
+                        <span class="w-icon">🌡️</span>
+                        <div class="w-info">
+                            <span class="w-label">Air Temp</span>
+                            <span class="w-val" id="weather-temp">24.5°C</span>
+                        </div>
+                    </div>
+                    <div class="weather-item">
+                        <span class="w-icon">💧</span>
+                        <div class="w-info">
+                            <span class="w-label">Air Humidity</span>
+                            <span class="w-val" id="weather-hum">58%</span>
+                        </div>
+                    </div>
+                    <div class="weather-item">
+                        <span class="w-icon">🪴</span>
+                        <div class="w-info">
+                            <span class="w-label">Soil Moisture (0-10cm)</span>
+                            <span class="w-val" id="weather-soil-moist">0.31 m³/m³</span>
+                        </div>
+                    </div>
+                    <div class="weather-item">
+                        <span class="w-icon">🌧️</span>
+                        <div class="w-info">
+                            <span class="w-label">Precipitation</span>
+                            <span class="w-val" id="weather-rain">0.0 mm</span>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- Primary Metric Scorecards (Real Satellite Telemetry) -->
+                <div class="metrics-grid">
+                    <!-- NDVI Card -->
+                    <div class="metric-card" id="card-ndvi">
+                        <div class="card-head">
+                            <span class="m-title">NDVI (Vegetation Biomass)</span>
+                            <span class="m-status status-healthy" id="ndvi-status-badge">Vigorous</span>
+                        </div>
+                        <div class="card-body">
+                            <span class="m-val highlight-green" id="metric-ndvi-val">0.78</span>
+                            <span class="m-formula">(B8 - B4) / (B8 + B4)</span>
+                        </div>
+                        <div class="m-progress"><div class="m-fill green-fill" id="ndvi-bar-fill" style="width: 78%;"></div></div>
+                        <span class="m-detail" id="ndvi-detail-text">Real Near-Infrared absorption</span>
+                    </div>
+
+                    <!-- NDWI Card -->
+                    <div class="metric-card" id="card-ndwi">
+                        <div class="card-head">
+                            <span class="m-title">NDWI (Canopy Moisture)</span>
+                            <span class="m-status status-optimal" id="ndwi-status-badge">Adequate</span>
+                        </div>
+                        <div class="card-body">
+                            <span class="m-val highlight-blue" id="metric-ndwi-val">0.48</span>
+                            <span class="m-formula">(B8 - B11) / (B8 + B11)</span>
+                        </div>
+                        <div class="m-progress"><div class="m-fill blue-fill" id="ndwi-bar-fill" style="width: 48%;"></div></div>
+                        <span class="m-detail" id="ndwi-detail-text">Short-Wave IR reflectance</span>
+                    </div>
+
+                    <!-- NDRE / Chlorophyll Card -->
+                    <div class="metric-card" id="card-ndre">
+                        <div class="card-head">
+                            <span class="m-title">NDRE (Red Edge Chlorophyll)</span>
+                            <span class="m-status status-healthy" id="ndre-status-badge">High Nitrogen</span>
+                        </div>
+                        <div class="card-body">
+                            <span class="m-val highlight-amber" id="metric-ndre-val">0.45</span>
+                            <span class="m-formula">(B8 - B5) / (B8 + B5)</span>
+                        </div>
+                        <div class="m-progress"><div class="m-fill amber-fill" id="ndre-bar-fill" style="width: 55%;"></div></div>
+                        <span class="m-detail">Chlorophyll & Nitrogen content</span>
+                    </div>
+
+                    <!-- SAVI Card -->
+                    <div class="metric-card" id="card-savi">
+                        <div class="card-head">
+                            <span class="m-title">SAVI (Soil Adjusted)</span>
+                            <span class="m-status status-healthy" id="savi-status-badge">Corrected</span>
+                        </div>
+                        <div class="card-body">
+                            <span class="m-val" id="metric-savi-val">0.68</span>
+                            <span class="m-formula">1.5*(B8-B4)/(B8+B4+0.5)</span>
+                        </div>
+                        <div class="m-progress"><div class="m-fill green-fill" id="savi-bar-fill" style="width: 68%;"></div></div>
+                        <span class="m-detail">Soil background attenuation</span>
+                    </div>
+                </div>
+
+                <!-- Real Spectral Bands Raw Reflectance -->
+                <div class="bands-card">
+                    <div class="bands-head">
+                        <span>🛰️ Sentinel-2 L2A BOA Reflectance Bands (10m - 20m)</span>
+                    </div>
+                    <div class="bands-grid">
+                        <div class="band-cell"><span class="b-name">B02 (Blue)</span><strong id="b-b2">0.082</strong></div>
+                        <div class="band-cell"><span class="b-name">B03 (Green)</span><strong id="b-b3">0.145</strong></div>
+                        <div class="band-cell"><span class="b-name">B04 (Red)</span><strong id="b-b4">0.092</strong></div>
+                        <div class="band-cell"><span class="b-name">B05 (RedEdge)</span><strong id="b-b5">0.210</strong></div>
+                        <div class="band-cell highlight-cell"><span class="b-name">B08 (NIR)</span><strong id="b-b8">0.584</strong></div>
+                        <div class="band-cell"><span class="b-name">B11 (SWIR)</span><strong id="b-b11">0.165</strong></div>
+                    </div>
+                </div>
+
+                <!-- Field Health Distribution Breakdown -->
+                <div class="zonal-breakdown-card">
+                    <div class="zonal-title">Real Zonal Health Distribution</div>
+                    <div class="zonal-bars">
+                        <div class="z-row">
+                            <span class="z-label">🟢 Healthy (NDVI ≥ 0.70):</span>
+                            <div class="z-bar-bg"><div class="z-fill bg-healthy" id="z-healthy-fill" style="width: 78%;"></div></div>
+                            <span class="z-pct" id="z-healthy-pct">78.0%</span>
+                        </div>
+                        <div class="z-row">
+                            <span class="z-label">🟡 Moderate (0.45 - 0.69):</span>
+                            <div class="z-bar-bg"><div class="z-fill bg-moderate" id="z-moderate-fill" style="width: 18%;"></div></div>
+                            <span class="z-pct" id="z-moderate-pct">18.0%</span>
+                        </div>
+                        <div class="z-row">
+                            <span class="z-label">🔴 Stressed (NDVI &lt; 0.45):</span>
+                            <div class="z-bar-bg"><div class="z-fill bg-stressed" id="z-stressed-fill" style="width: 4%;"></div></div>
+                            <span class="z-pct" id="z-stressed-pct">4.0%</span>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- Historical Multi-Temporal Satellite Trend Chart -->
+                <div class="chart-card">
+                    <div class="chart-card-header">
+                        <h3>Real Sentinel-2 Multi-Temporal Progression</h3>
+                        <span class="chart-sub" id="chart-sub-label">STAC Revisit Series</span>
+                    </div>
+                    <div class="chart-canvas-box">
+                        <canvas id="phenology-chart"></canvas>
+                    </div>
+                </div>
+
+                <!-- Automated Agronomic Recommendations -->
+                <div class="advisory-card">
+                    <div class="advisory-header">
+                        <h3>Automated Precision Agronomy Advisory</h3>
+                        <span class="ai-pill">Real Satellite AI</span>
+                    </div>
+                    <div class="advisory-list" id="advisory-list">
+                        <!-- Dynamically filled -->
+                    </div>
+                </div>
+            </section>
+        </main>
+    </div>
+
+    <script src="app.js"></script>
+</body>
+</html>
