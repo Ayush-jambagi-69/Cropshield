@@ -39,8 +39,16 @@ document.addEventListener('DOMContentLoaded', () => {
 
     // Leaflet layers
     let farmBorderLayer = null;
-    let canvasHeatmapLayer = null;   // Our real-data canvas heatmap overlay
-    let realSatTileLayer = null;     // Full scene tile layer for reference
+    let gridHeatmapLayerGroup = null; // Interactive grid-based health visualization
+    let realSatTileLayer = null;      // Full scene tile layer for RGB/NIR & reference
+    let activeAnalysisId = 0;         // Prevents stale responses from overwriting newer field
+    let activeAbortController = null;
+    let lastGridData = null;
+
+    const DEFAULT_HEALTH_THRESHOLDS = {
+        healthy_min_ndvi: 0.60,
+        moderate_min_ndvi: 0.35,
+    };
 
     // ─── 3. DOM refs ──────────────────────────────────────────────────────────
     const $ = id => document.getElementById(id);
@@ -150,73 +158,245 @@ document.addEventListener('DOMContentLoaded', () => {
         map.fitBounds(farmBorderLayer.getBounds(), { padding: [40, 40] });
     }
 
-    // ─── 8. Canvas heatmap from REAL grid data ────────────────────────────────
-    function ndviToColor(ndvi, layer) {
-        if (layer === 'ndwi') {
-            // Dry-orange → Yellow → Blue
-            if (ndvi < 0.20) return [230, 80, 0];
-            if (ndvi < 0.40) return [255, 200, 0];
-            const t = Math.min(1, (ndvi - 0.40) / 0.50);
-            return [Math.round(0 + (1 - t) * 60), Math.round(160 + t * 80), 255];
-        }
-        // NDVI: Red → Yellow → Green
-        if (ndvi < 0.20) return [210, 0, 0];
-        if (ndvi < 0.40) {
-            const t = (ndvi - 0.20) / 0.20;
-            return [210, Math.round(t * 200), 0];
-        }
-        if (ndvi < 0.60) {
-            const t = (ndvi - 0.40) / 0.20;
-            return [Math.round(210 - t * 210), 200, 0];
-        }
-        const t = Math.min(1, (ndvi - 0.60) / 0.35);
-        return [0, Math.round(200 + t * 55), Math.round(t * 50)];
+    // ─── 8. Interactive grid-based health heatmap from REAL data ─────────────
+    function classifyHealth(ndvi, thresholds = DEFAULT_HEALTH_THRESHOLDS) {
+        if (ndvi === null || ndvi === undefined || !Number.isFinite(ndvi)) return null;
+        if (ndvi >= thresholds.healthy_min_ndvi) return 'healthy';
+        if (ndvi >= thresholds.moderate_min_ndvi) return 'moderate';
+        return 'stressed';
     }
 
-    function buildCanvasHeatmap(gridMatrix, gridN, bounds, layer) {
-        const canvas = document.createElement('canvas');
-        canvas.width = gridN;
-        canvas.height = gridN;
-        const ctx = canvas.getContext('2d');
-        const img = ctx.createImageData(gridN, gridN);
+    function healthColor(healthClass) {
+        if (healthClass === 'healthy') return '#00e676';
+        if (healthClass === 'moderate') return '#ffca28';
+        if (healthClass === 'stressed') return '#ff5252';
+        return null;
+    }
+
+    function valueToLayerColor(cell, layer, thresholds) {
+        if (!cell || !cell.indices) return null;
+        if (layer === 'ndvi') {
+            const hc = cell.health_class || classifyHealth(cell.indices.NDVI, thresholds);
+            return healthColor(hc);
+        }
+        const val = layer === 'ndwi' ? cell.indices.NDWI
+            : layer === 'ndre' ? cell.indices.NDRE
+            : layer === 'savi' ? cell.indices.SAVI
+            : cell.indices.NDVI;
+        if (val === null || val === undefined || !Number.isFinite(val)) return null;
+        if (layer === 'ndwi') {
+            if (val < 0.20) return '#ff6400';
+            if (val < 0.40) return '#ffd200';
+            return '#00b0ff';
+        }
+        if (layer === 'ndre') {
+            if (val < 0.20) return '#440154';
+            if (val < 0.45) return '#21918c';
+            return '#fde725';
+        }
+        // savi
+        if (val < 0.30) return '#ff5252';
+        if (val < 0.55) return '#ffca28';
+        return '#00e676';
+    }
+
+    function clearHeatmap() {
+        if (gridHeatmapLayerGroup) {
+            map.removeLayer(gridHeatmapLayerGroup);
+            gridHeatmapLayerGroup = null;
+        }
+        const hud = $('pixel-probe-hud');
+        if (hud) hud.style.display = 'none';
+    }
+
+    function updatePixelProbe(cell, thresholds) {
+        const hud = $('pixel-probe-hud');
+        if (!hud || !cell || !cell.indices || !cell.bands) return;
+        hud.style.display = 'block';
+        $('probe-coord').innerText = `${cell.lat.toFixed(4)}, ${cell.lng.toFixed(4)}`;
+        $('probe-ndvi').innerText = cell.indices.NDVI.toFixed(3);
+        $('probe-ndwi').innerText = cell.indices.NDWI.toFixed(3);
+        $('probe-b4').innerText = cell.bands.B04.toFixed(4);
+        $('probe-b8').innerText = cell.bands.B08.toFixed(4);
+        $('probe-b11').innerText = cell.bands.B11.toFixed(4);
+
+        const hc = cell.health_class || classifyHealth(cell.indices.NDVI, thresholds);
+        const statusEl = $('probe-status');
+        if (hc === 'healthy') {
+            statusEl.innerText = 'Healthy';
+            statusEl.className = 'badge badge-success';
+        } else if (hc === 'moderate') {
+            statusEl.innerText = 'Moderate';
+            statusEl.className = 'badge badge-warning';
+        } else {
+            statusEl.innerText = 'Stressed';
+            statusEl.className = 'badge badge-danger';
+        }
+    }
+
+    function renderGridHeatmap(gridData, layer) {
+        clearHeatmap();
+
+        // Optical/NIR layers use the real Sentinel-2 tile layer directly
+        if (layer === 'rgb' || layer === 'nir') {
+            if (realSatTileLayer) realSatTileLayer.setOpacity(currentOpacity);
+            if (farmBorderLayer) farmBorderLayer.bringToFront();
+            return;
+        }
+        if (realSatTileLayer) realSatTileLayer.setOpacity(0.0);
+
+        if (!gridData || !gridData.grid_matrix || !gridData.bbox) return;
+        const gridN = gridData.grid_n || gridData.grid_matrix.length;
+        const bbox = gridData.bbox;
+        const thresholds = (gridData.zonal_distribution && gridData.zonal_distribution.thresholds) || DEFAULT_HEALTH_THRESHOLDS;
+
+        const latSpan = Math.max(0.0002, bbox.max_lat - bbox.min_lat);
+        const lngSpan = Math.max(0.0002, bbox.max_lng - bbox.min_lng);
+        const stepLat = gridN > 1 ? (latSpan * 0.8) / (gridN - 1) : latSpan * 0.8;
+        const stepLng = gridN > 1 ? (lngSpan * 0.8) / (gridN - 1) : lngSpan * 0.8;
+        const halfLat = stepLat / 2;
+        const halfLng = stepLng / 2;
+
+        gridHeatmapLayerGroup = L.layerGroup();
 
         for (let r = 0; r < gridN; r++) {
             for (let c = 0; c < gridN; c++) {
-                const cell = gridMatrix[r] && gridMatrix[r][c];
-                const val = cell
-                    ? (layer === 'ndwi' ? cell.indices.NDWI : cell.indices.NDVI)
-                    : 0.3;
-                const [red, grn, blu] = ndviToColor(val, layer);
-                const idx = (r * gridN + c) * 4;
-                img.data[idx] = red;
-                img.data[idx + 1] = grn;
-                img.data[idx + 2] = blu;
-                img.data[idx + 3] = cell ? 200 : 80;
+                const cell = gridData.grid_matrix[r] && gridData.grid_matrix[r][c];
+                // Do not render outside-polygon or invalid/nodata cells
+                if (!cell || !cell.indices || !Number.isFinite(cell.indices.NDVI)) continue;
+
+                const fillColor = valueToLayerColor(cell, layer, thresholds);
+                if (!fillColor) continue;
+
+                const cellBounds = [
+                    [cell.lat - halfLat, cell.lng - halfLng],
+                    [cell.lat + halfLat, cell.lng + halfLng]
+                ];
+
+                const rect = L.rectangle(cellBounds, {
+                    color: 'rgba(255, 255, 255, 0.28)',
+                    weight: 1,
+                    fillColor,
+                    fillOpacity: currentOpacity,
+                });
+
+                rect.on('mouseover click', () => {
+                    rect.setStyle({ weight: 2, color: '#ffffff' });
+                    updatePixelProbe(cell, thresholds);
+                });
+                rect.on('mouseout', () => {
+                    rect.setStyle({ weight: 1, color: 'rgba(255, 255, 255, 0.28)' });
+                });
+
+                gridHeatmapLayerGroup.addLayer(rect);
             }
         }
-        ctx.putImageData(img, 0, 0);
 
-        if (canvasHeatmapLayer) map.removeLayer(canvasHeatmapLayer);
-        canvasHeatmapLayer = L.imageOverlay(canvas.toDataURL(), bounds, {
-            opacity: currentOpacity, interactive: false
-        }).addTo(map);
-        canvasHeatmapLayer.bringToFront();
+        gridHeatmapLayerGroup.addTo(map);
         if (farmBorderLayer) farmBorderLayer.bringToFront();
     }
 
+    // ─── 8b. Loading, clear-old, and error state helpers ──────────────────────
+    function clearDashboardMetrics() {
+        ['metric-ndvi-val', 'metric-ndwi-val', 'metric-ndre-val', 'metric-savi-val',
+         'b-b2', 'b-b3', 'b-b4', 'b-b5', 'b-b8', 'b-b11',
+         'z-avg-ndvi', 'z-valid-cells', 'z-excluded-cells'].forEach(id => {
+            const el = $(id);
+            if (el) el.innerText = '--';
+        });
+        ['ndvi-bar-fill', 'ndwi-bar-fill', 'ndre-bar-fill', 'savi-bar-fill',
+         'z-healthy-fill', 'z-moderate-fill', 'z-stressed-fill'].forEach(id => {
+            const el = $(id);
+            if (el) el.style.width = '0%';
+        });
+        ['z-healthy-pct', 'z-moderate-pct', 'z-stressed-pct'].forEach(id => {
+            const el = $(id);
+            if (el) el.innerText = '--';
+        });
+        $('telem-scene-id').innerText = 'Loading STAC...';
+        $('telem-date').innerText = '-';
+        $('telem-cloud').innerText = '-';
+        $('advisory-list').innerHTML = '';
+        phenologyChart.data.labels = [];
+        phenologyChart.data.datasets[0].data = [];
+        phenologyChart.data.datasets[1].data = [];
+        phenologyChart.update();
+    }
+
+    function setLoadingState(message) {
+        lastGridData = null;
+        clearHeatmap();
+        clearDashboardMetrics();
+
+        const overlay = $('map-status-overlay');
+        const card = $('map-status-card');
+        const spinner = $('map-status-spinner');
+        const text = $('map-status-text');
+        if (overlay && card && spinner && text) {
+            overlay.style.display = 'flex';
+            card.classList.remove('error');
+            spinner.style.display = 'inline-block';
+            text.innerText = message;
+        }
+        const alertBox = $('analysis-alert');
+        if (alertBox) {
+            alertBox.style.display = 'block';
+            alertBox.className = 'analysis-alert loading';
+            alertBox.innerText = `🛰️ ${message}`;
+        }
+        $('status-text-val').innerText = 'Analyzing...';
+    }
+
+    function setErrorState(message) {
+        lastGridData = null;
+        clearHeatmap();
+        clearDashboardMetrics();
+
+        const overlay = $('map-status-overlay');
+        const card = $('map-status-card');
+        const spinner = $('map-status-spinner');
+        const text = $('map-status-text');
+        if (overlay && card && spinner && text) {
+            overlay.style.display = 'flex';
+            card.classList.add('error');
+            spinner.style.display = 'none';
+            text.innerText = `⚠️ ${message}`;
+        }
+        const alertBox = $('analysis-alert');
+        if (alertBox) {
+            alertBox.style.display = 'block';
+            alertBox.className = 'analysis-alert error';
+            alertBox.innerText = `⚠️ ${message}`;
+        }
+        $('status-text-val').innerText = 'No Valid Imagery';
+    }
+
+    function clearStatusOverlay() {
+        const overlay = $('map-status-overlay');
+        if (overlay) overlay.style.display = 'none';
+        const alertBox = $('analysis-alert');
+        if (alertBox) alertBox.style.display = 'none';
+    }
+
     // ─── 9. Load real satellite TILE layer (full-scene spectral reference) ────
-    async function loadSatTileLayer() {
+    async function loadSatTileLayer(requestId, signal) {
         const centroid = polygonCentroid(getActivePolygon());
+        const showTile = activeLayer === 'rgb' || activeLayer === 'nir';
         try {
-            const r = await fetch(`/api/real-satellite-layer?lat=${centroid.lat}&lng=${centroid.lng}&layer=${activeLayer}`);
+            const r = await fetch(
+                `/api/real-satellite-layer?lat=${centroid.lat}&lng=${centroid.lng}&layer=${activeLayer}`,
+                { signal }
+            );
             const d = await r.json();
+            if (requestId !== activeAnalysisId) return;
             if (d.status === 'success' && d.tile_url) {
                 if (realSatTileLayer) map.removeLayer(realSatTileLayer);
                 realSatTileLayer = L.tileLayer(d.tile_url, {
                     attribution: 'Copernicus Sentinel-2 © ESA',
-                    opacity: 0.0,   // Keep this invisible — we show our clipped canvas instead
+                    opacity: showTile ? currentOpacity : 0.0,
                     maxZoom: 18
                 }).addTo(map);
+                if (farmBorderLayer) farmBorderLayer.bringToFront();
                 // Update telemetry
                 $('telem-scene-id').innerText = d.scene_id.slice(0, 22) + '…';
                 $('telem-scene-id').title = d.scene_id;
@@ -225,47 +405,58 @@ document.addEventListener('DOMContentLoaded', () => {
                 $('status-text-val').innerText = `${d.platform} Live`;
             }
         } catch (e) {
+            if (e && e.name === 'AbortError') return;
             console.warn('Tile layer load error:', e);
         }
-        updateLegendUI();
+        if (requestId === activeAnalysisId) updateLegendUI();
     }
 
     // ─── 10. Core field analysis: calls grid API, updates heatmap + dashboard ─
-    async function analyzeField() {
+    async function analyzeField(requestId, signal) {
         const polygon = getActivePolygon();
         const centroid = polygonCentroid(polygon);
         scanBtn.innerText = '🛰️ Fetching Satellite Grid…';
+        scanBtn.disabled = true;
 
         try {
             const [gridResp, weatherResp] = await Promise.all([
                 fetch('/api/analyze-field-grid', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ polygon, grid_n: 6 })
+                    body: JSON.stringify({ polygon, grid_n: 6 }),
+                    signal
                 }),
-                fetch(`/api/weather-advisory?lat=${centroid.lat}&lng=${centroid.lng}`)
+                fetch(`/api/weather-advisory?lat=${centroid.lat}&lng=${centroid.lng}`, { signal })
             ]);
 
-            const gridData = await gridResp.json();
-            const weatherData = await weatherResp.json();
+            const gridData = await gridResp.json().catch(() => ({
+                status: 'error',
+                message: `Server returned HTTP ${gridResp.status}`
+            }));
+            const weatherData = await weatherResp.json().catch(() => null);
 
-            if (gridData.status !== 'success') {
-                console.error('Grid analysis failed:', gridData.message);
-                scanBtn.innerHTML = '🛰️ Refresh Satellite Scene';
+            if (requestId !== activeAnalysisId) return;
+
+            if (!gridResp.ok || gridData.status !== 'success') {
+                setErrorState(gridData.message || 'No valid satellite measurements available for this field.');
                 return;
             }
 
-            // Build heatmap from real grid values
-            const polyBounds = farmBorderLayer.getBounds();
-            buildCanvasHeatmap(gridData.grid_matrix, gridData.grid_n, polyBounds, activeLayer);
-
-            // Update all dashboard metrics with real data
+            lastGridData = gridData;
+            clearStatusOverlay();
+            renderGridHeatmap(gridData, activeLayer);
             updateDashboard(gridData, weatherData);
 
         } catch (e) {
+            if (e && e.name === 'AbortError') return;
+            if (requestId !== activeAnalysisId) return;
             console.error('Analysis error:', e);
+            setErrorState('Unable to fetch Sentinel-2 analysis. Please check connection and retry.');
         } finally {
-            scanBtn.innerHTML = '🛰️ Refresh Satellite Scene';
+            if (requestId === activeAnalysisId) {
+                scanBtn.innerHTML = '🛰️ Refresh Satellite Scene';
+                scanBtn.disabled = false;
+            }
         }
     }
 
@@ -273,8 +464,9 @@ document.addEventListener('DOMContentLoaded', () => {
     function updateDashboard(gridData, weatherData) {
         const ind = gridData.center_indices;
         const bands = gridData.center_bands_raw;
-        const zonal = gridData.zonal_distribution;
-        const metrics = gridData.metrics;
+        const zonal = gridData.zonal_distribution || {};
+        const metrics = gridData.metrics || {};
+        const thresholds = zonal.thresholds || DEFAULT_HEALTH_THRESHOLDS;
 
         // Header
         $('crop-type-badge').innerText = `Crop: ${currentFarm.crop}`;
@@ -287,9 +479,10 @@ document.addEventListener('DOMContentLoaded', () => {
         $('metric-ndvi-val').innerText = ndvi.toFixed(3);
         $('ndvi-bar-fill').style.width = `${Math.min(100, Math.max(0, ndvi * 100))}%`;
         const ndviBadge = $('ndvi-status-badge');
-        if (ndvi >= 0.65) { ndviBadge.innerText = 'Vigorous';  ndviBadge.className = 'm-status status-healthy'; }
-        else if (ndvi >= 0.40) { ndviBadge.innerText = 'Moderate'; ndviBadge.className = 'm-status status-optimal'; }
-        else { ndviBadge.innerText = 'Stressed';  ndviBadge.className = 'm-status status-warning'; }
+        const ndviClass = classifyHealth(ndvi, thresholds);
+        if (ndviClass === 'healthy') { ndviBadge.innerText = 'Healthy';  ndviBadge.className = 'm-status status-healthy'; }
+        else if (ndviClass === 'moderate') { ndviBadge.innerText = 'Moderate'; ndviBadge.className = 'm-status status-warning'; }
+        else { ndviBadge.innerText = 'Stressed';  ndviBadge.className = 'm-status status-danger'; }
 
         // NDWI
         const ndwi = ind.NDWI;
@@ -315,7 +508,18 @@ document.addEventListener('DOMContentLoaded', () => {
             $('b-b11').innerText = bands.B11.toFixed(4);
         }
 
-        // Zonal distribution
+        // Field Health Statistics & Zonal Distribution
+        $('z-avg-ndvi').innerText = Number.isFinite(metrics.avg_ndvi) ? metrics.avg_ndvi.toFixed(3) : '--';
+        $('z-valid-cells').innerText = zonal.valid_cells ?? '--';
+        $('z-excluded-cells').innerText = zonal.excluded_cells ?? '--';
+
+        const hMin = thresholds.healthy_min_ndvi.toFixed(2);
+        const mMin = thresholds.moderate_min_ndvi.toFixed(2);
+        const mMax = (thresholds.healthy_min_ndvi - 0.01).toFixed(2);
+        $('z-healthy-label').innerText = `🟢 Healthy (NDVI ≥ ${hMin}):`;
+        $('z-moderate-label').innerText = `🟡 Moderate (${mMin} - ${mMax}):`;
+        $('z-stressed-label').innerText = `🔴 Stressed (NDVI < ${mMin}):`;
+
         $('z-healthy-pct').innerText = `${zonal.healthy_pct}%`;
         $('z-healthy-fill').style.width = `${zonal.healthy_pct}%`;
         $('z-moderate-pct').innerText = `${zonal.moderate_pct}%`;
@@ -342,7 +546,7 @@ document.addEventListener('DOMContentLoaded', () => {
         phenologyChart.data.datasets[0].label = `Real NDVI (avg=${metrics.avg_ndvi})`;
         phenologyChart.data.datasets[1].label = `Real NDWI (avg=${gridData.metrics.avg_ndwi ?? ndwi.toFixed(3)})`;
         phenologyChart.update();
-        $('chart-sub-label').innerText = `${allNdvi.length} real 10m satellite cells`;
+        $('chart-sub-label').innerText = `${allNdvi.length} real inside-polygon cells`;
 
         // Weather
         if (weatherData && weatherData.current) {
@@ -371,16 +575,29 @@ document.addEventListener('DOMContentLoaded', () => {
 
     // ─── 12. Legend ───────────────────────────────────────────────────────────
     function updateLegendUI() {
+        const thresholds = (lastGridData && lastGridData.zonal_distribution && lastGridData.zonal_distribution.thresholds) || DEFAULT_HEALTH_THRESHOLDS;
+        const hMin = thresholds.healthy_min_ndvi.toFixed(2);
+        const mMin = thresholds.moderate_min_ndvi.toFixed(2);
+        const mMax = (thresholds.healthy_min_ndvi - 0.01).toFixed(2);
+
         const configs = {
-            ndvi: { title: 'Real NDVI', grad: 'linear-gradient(90deg,#d73027 0%,#fee08b 40%,#66bd63 70%,#1a9850 100%)', low: '-0.1 (Bare/Water)', mid: '0.40 (Moderate)', high: '0.90 (Vigorous)' },
-            ndwi: { title: 'Real NDWI (Moisture)', grad: 'linear-gradient(90deg,#ff6400 0%,#ffd200 40%,#00b0ff 100%)', low: '-0.2 (Dry)', mid: '0.30 (Moderate)', high: '0.80 (Moist)' },
-            ndre: { title: 'Real NDRE (Chlorophyll)', grad: 'linear-gradient(90deg,#440154 0%,#21918c 50%,#fde725 100%)', low: '0.0 (Low N)', mid: '0.35 (Normal)', high: '0.80 (High N)' },
-            savi: { title: 'Real SAVI', grad: 'linear-gradient(90deg,#d73027 0%,#fee08b 50%,#1a9850 100%)', low: '0.0 (Soil)', mid: '0.40 (Emerging)', high: '0.80 (Dense)' },
-            nir:  { title: 'False Color NIR', grad: 'linear-gradient(90deg,#111 0%,#880022 50%,#ff0044 100%)', low: 'Non-veg', mid: 'Crops', high: 'Vigorous' },
-            rgb:  { title: 'True Color RGB', grad: 'linear-gradient(90deg,#332211 0%,#556633 50%,#226622 100%)', low: 'True Optical', mid: 'BOA L2A', high: '10m GSD' },
+            ndvi: {
+                title: 'Field Health Classification (NDVI)',
+                unit: 'Inside Polygon',
+                grad: 'linear-gradient(90deg,#ff5252 0%,#ff5252 33%,#ffca28 33%,#ffca28 66%,#00e676 66%,#00e676 100%)',
+                low: `🔴 Stressed (< ${mMin})`,
+                mid: `🟡 Moderate (${mMin}–${mMax})`,
+                high: `🟢 Healthy (≥ ${hMin})`
+            },
+            ndwi: { title: 'Real NDWI / NDMI (Moisture)', unit: 'B08 & B11', grad: 'linear-gradient(90deg,#ff6400 0%,#ffd200 40%,#00b0ff 100%)', low: '-0.2 (Dry)', mid: '0.30 (Moderate)', high: '0.80 (Moist)' },
+            ndre: { title: 'Real NDRE (Chlorophyll)', unit: 'B08 & B05', grad: 'linear-gradient(90deg,#440154 0%,#21918c 50%,#fde725 100%)', low: '0.0 (Low N)', mid: '0.35 (Normal)', high: '0.80 (High N)' },
+            savi: { title: 'Real SAVI', unit: 'Soil Adjusted', grad: 'linear-gradient(90deg,#ff5252 0%,#ffca28 50%,#00e676 100%)', low: '0.0 (Soil)', mid: '0.40 (Emerging)', high: '0.80 (Dense)' },
+            nir:  { title: 'False Color NIR', unit: 'Sentinel-2', grad: 'linear-gradient(90deg,#111 0%,#880022 50%,#ff0044 100%)', low: 'Non-veg', mid: 'Crops', high: 'Vigorous' },
+            rgb:  { title: 'True Color RGB', unit: 'Sentinel-2', grad: 'linear-gradient(90deg,#332211 0%,#556633 50%,#226622 100%)', low: 'True Optical', mid: 'BOA L2A', high: '10m GSD' },
         };
         const c = configs[activeLayer] || configs.ndvi;
         $('legend-title').innerText = c.title;
+        if ($('legend-unit')) $('legend-unit').innerText = c.unit;
         $('legend-gradient-bar').style.background = c.grad;
         $('tick-low').innerText = c.low;
         $('tick-mid').innerText = c.mid;
@@ -389,20 +606,36 @@ document.addEventListener('DOMContentLoaded', () => {
 
     // ─── 13. Full field refresh ───────────────────────────────────────────────
     function refreshField() {
+        activeAnalysisId += 1;
+        const requestId = activeAnalysisId;
+        if (activeAbortController) activeAbortController.abort();
+        activeAbortController = new AbortController();
+        const signal = activeAbortController.signal;
+
         const coords = getActivePolygon();
         const centroid = polygonCentroid(coords);
         currentFarm.lat = centroid.lat;
         currentFarm.lng = centroid.lng;
         renderBorder(coords);
-        loadSatTileLayer();
-        analyzeField();
+        setLoadingState(`Analyzing Sentinel-2 imagery for ${currentFarm.name}...`);
+        loadSatTileLayer(requestId, signal);
+        analyzeField(requestId, signal);
     }
 
     // ─── 14. Opacity slider ───────────────────────────────────────────────────
     opacitySlider.addEventListener('input', e => {
         currentOpacity = parseFloat(e.target.value) / 100;
         opacityValText.innerText = `${e.target.value}%`;
-        if (canvasHeatmapLayer) canvasHeatmapLayer.setOpacity(currentOpacity);
+        if (gridHeatmapLayerGroup) {
+            gridHeatmapLayerGroup.eachLayer(layer => {
+                if (typeof layer.setStyle === 'function') {
+                    layer.setStyle({ fillOpacity: currentOpacity });
+                }
+            });
+        }
+        if (realSatTileLayer && (activeLayer === 'rgb' || activeLayer === 'nir')) {
+            realSatTileLayer.setOpacity(currentOpacity);
+        }
     });
 
     // ─── 15. Layer buttons ────────────────────────────────────────────────────
@@ -412,8 +645,18 @@ document.addEventListener('DOMContentLoaded', () => {
             btn.classList.add('active');
             activeLayer = btn.dataset.layer;
             updateLegendUI();
-            // Rebuild canvas heatmap with same grid data using new layer colors
-            analyzeField();
+            if (activeLayer === 'rgb' || activeLayer === 'nir') {
+                clearHeatmap();
+                if (activeAbortController) {
+                    loadSatTileLayer(activeAnalysisId, activeAbortController.signal);
+                } else {
+                    loadSatTileLayer(activeAnalysisId, undefined);
+                }
+            } else if (lastGridData) {
+                renderGridHeatmap(lastGridData, activeLayer);
+            } else {
+                refreshField();
+            }
         });
     });
 
@@ -446,7 +689,7 @@ document.addEventListener('DOMContentLoaded', () => {
         drawToast.style.display = 'flex';
         map.getContainer().style.cursor = 'crosshair';
         if (farmBorderLayer) map.removeLayer(farmBorderLayer);
-        if (canvasHeatmapLayer) map.removeLayer(canvasHeatmapLayer);
+        clearHeatmap();
     }
 
     function cancelDrawing() {

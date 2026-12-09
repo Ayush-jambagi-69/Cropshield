@@ -17,6 +17,29 @@ CORS(app)
 
 REQUIRED_BANDS = ("B02", "B03", "B04", "B05", "B08", "B11")
 
+# Configurable NDVI vegetation-condition thresholds (approximate categories, not disease diagnoses)
+HEALTH_THRESHOLDS = {
+    "healthy_min_ndvi": 0.60,
+    "moderate_min_ndvi": 0.35,
+}
+
+
+def classify_ndvi_health(ndvi, thresholds=HEALTH_THRESHOLDS):
+    """Classify a valid NDVI value into healthy, moderate, or stressed."""
+    if ndvi is None:
+        return None
+    try:
+        val = float(ndvi)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(val):
+        return None
+    if val >= thresholds["healthy_min_ndvi"]:
+        return "healthy"
+    if val >= thresholds["moderate_min_ndvi"]:
+        return "moderate"
+    return "stressed"
+
 # SAS token cache (avoids repeated Planetary Computer auth calls)
 _SAS_TOKEN_CACHE = {"token": None, "expires": 0}
 _TOKEN_LOCK = threading.Lock()
@@ -337,11 +360,13 @@ def _sample_scene_grid(polygon_coords, grid_n, item_id, token, boa_offset):
         bands = sample_point(lng, lat, item_id, token, boa_offset=boa_offset)
         if bands:
             ind = compute_indices(bands)
+            health_class = classify_ndvi_health(ind.get("NDVI"))
             return (r_idx, c_idx, {
                 "lat": round(lat, 5),
                 "lng": round(lng, 5),
                 "bands": {k: round(v, 4) for k, v in bands.items()},
                 "indices": ind,
+                "health_class": health_class,
             }, bands)
         return (r_idx, c_idx, None, None)
 
@@ -457,8 +482,19 @@ def analyze_field_grid():
     min_ndvi = float(np.min(all_ndvi))
     max_ndvi = float(np.max(all_ndvi))
 
-    healthy_pct = round(sum(1 for v in all_ndvi if v >= 0.55) / len(all_ndvi) * 100, 1)
-    moderate_pct = round(sum(1 for v in all_ndvi if 0.35 <= v < 0.55) / len(all_ndvi) * 100, 1)
+    total_cells = grid_n * grid_n
+    valid_cells = len(all_ndvi)
+    excluded_cells = total_cells - valid_cells
+
+    classes = [classify_ndvi_health(v) for v in all_ndvi]
+    healthy_count = sum(1 for c in classes if c == "healthy")
+    moderate_count = sum(1 for c in classes if c == "moderate")
+    stressed_count = sum(1 for c in classes if c == "stressed")
+
+    healthy_pct = round(healthy_count / valid_cells * 100, 1)
+    moderate_pct = round(moderate_count / valid_cells * 100, 1)
+    if healthy_pct + moderate_pct > 100.0:
+        moderate_pct = round(100.0 - healthy_pct, 1)
     stressed_pct = max(0.0, round(100.0 - healthy_pct - moderate_pct, 1))
 
     # Sample centroid only if inside polygon; otherwise average valid inside-polygon cells
@@ -551,7 +587,11 @@ def analyze_field_grid():
         "zonal_distribution": {
             "healthy_pct": healthy_pct,
             "moderate_pct": moderate_pct,
-            "stressed_pct": stressed_pct
+            "stressed_pct": stressed_pct,
+            "valid_cells": valid_cells,
+            "excluded_cells": excluded_cells,
+            "total_cells": total_cells,
+            "thresholds": dict(HEALTH_THRESHOLDS),
         },
         "grid_n": grid_n,
         "grid_matrix": grid_matrix,  # NxN list-of-lists with real NDVI/NDWI per cell

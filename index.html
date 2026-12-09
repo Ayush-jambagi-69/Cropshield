@@ -105,6 +105,14 @@
                 <!-- Leaflet Map Container -->
                 <div class="map-wrapper">
                     <div id="satellite-map"></div>
+
+                    <!-- Loading / Error Status Overlay -->
+                    <div class="map-status-overlay" id="map-status-overlay" style="display: none;">
+                        <div class="map-status-card" id="map-status-card">
+                            <span class="map-status-spinner" id="map-status-spinner"></span>
+                            <span id="map-status-text">Analyzing Sentinel-2 imagery...</span>
+                        </div>
+                    </div>
                     
                     <!-- Real-Time Pixel Probe HUD Popup -->
                     <div class="pixel-probe-hud" id="pixel-probe-hud" style="display: none;">
@@ -125,14 +133,14 @@
                     <!-- Spectral Color Bar Legend -->
                     <div class="legend-card" id="legend-card">
                         <div class="legend-header">
-                            <span id="legend-title">NDVI Index Scale</span>
-                            <span class="legend-unit">[-0.1 to +1.0]</span>
+                            <span id="legend-title">Field Health Classification (NDVI)</span>
+                            <span class="legend-unit" id="legend-unit">Inside Polygon</span>
                         </div>
                         <div class="legend-gradient" id="legend-gradient-bar"></div>
                         <div class="legend-ticks">
-                            <span id="tick-low">-0.1 (Water/Bare)</span>
-                            <span id="tick-mid">0.40 (Moderate)</span>
-                            <span id="tick-high">0.90 (Dense Canopy)</span>
+                            <span id="tick-low">🔴 Stressed (&lt; 0.35)</span>
+                            <span id="tick-mid">🟡 Moderate (0.35–0.59)</span>
+                            <span id="tick-high">🟢 Healthy (≥ 0.60)</span>
                         </div>
                     </div>
 
@@ -154,6 +162,8 @@
                     </div>
                     <span class="coverage-pill" id="field-area-pill">14.2 Acres (~57,460 m²)</span>
                 </div>
+
+                <div class="analysis-alert" id="analysis-alert" style="display: none;"></div>
 
                 <!-- Weather & Soil Conditions Bar -->
                 <div class="weather-bar" id="weather-bar">
@@ -263,24 +273,30 @@
 
                 <!-- Field Health Distribution Breakdown -->
                 <div class="zonal-breakdown-card">
-                    <div class="zonal-title">Real Zonal Health Distribution</div>
+                    <div class="zonal-title">Field Health Distribution (Inside Polygon)</div>
+                    <div class="zonal-stats-summary">
+                        <div class="z-stat-pill"><span>Avg NDVI:</span> <strong id="z-avg-ndvi">--</strong></div>
+                        <div class="z-stat-pill"><span>Valid Cells:</span> <strong id="z-valid-cells">--</strong></div>
+                        <div class="z-stat-pill"><span>Excluded Cells:</span> <strong id="z-excluded-cells">--</strong></div>
+                    </div>
                     <div class="zonal-bars">
                         <div class="z-row">
-                            <span class="z-label">🟢 Healthy (NDVI ≥ 0.70):</span>
-                            <div class="z-bar-bg"><div class="z-fill bg-healthy" id="z-healthy-fill" style="width: 78%;"></div></div>
-                            <span class="z-pct" id="z-healthy-pct">78.0%</span>
+                            <span class="z-label" id="z-healthy-label">🟢 Healthy (NDVI ≥ 0.60):</span>
+                            <div class="z-bar-bg"><div class="z-fill bg-healthy" id="z-healthy-fill" style="width: 0%;"></div></div>
+                            <span class="z-pct" id="z-healthy-pct">--</span>
                         </div>
                         <div class="z-row">
-                            <span class="z-label">🟡 Moderate (0.45 - 0.69):</span>
-                            <div class="z-bar-bg"><div class="z-fill bg-moderate" id="z-moderate-fill" style="width: 18%;"></div></div>
-                            <span class="z-pct" id="z-moderate-pct">18.0%</span>
+                            <span class="z-label" id="z-moderate-label">🟡 Moderate (0.35 - 0.59):</span>
+                            <div class="z-bar-bg"><div class="z-fill bg-moderate" id="z-moderate-fill" style="width: 0%;"></div></div>
+                            <span class="z-pct" id="z-moderate-pct">--</span>
                         </div>
                         <div class="z-row">
-                            <span class="z-label">🔴 Stressed (NDVI &lt; 0.45):</span>
-                            <div class="z-bar-bg"><div class="z-fill bg-stressed" id="z-stressed-fill" style="width: 4%;"></div></div>
-                            <span class="z-pct" id="z-stressed-pct">4.0%</span>
+                            <span class="z-label" id="z-stressed-label">🔴 Stressed (NDVI &lt; 0.35):</span>
+                            <div class="z-bar-bg"><div class="z-fill bg-stressed" id="z-stressed-fill" style="width: 0%;"></div></div>
+                            <span class="z-pct" id="z-stressed-pct">--</span>
                         </div>
                     </div>
+                    <div class="zonal-disclaimer">Approximate vegetation-condition categories based on NDVI thresholds, not disease diagnoses.</div>
                 </div>
 
                 <!-- Historical Multi-Temporal Satellite Trend Chart -->
