@@ -326,6 +326,13 @@ body {
     gap: 0.4rem;
 }
 
+.btn:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+    transform: none !important;
+    box-shadow: none !important;
+}
+
 .btn-sm { padding: 0.35rem 0.65rem; font-size: 0.72rem; }
 .btn-xs { padding: 0.2rem 0.45rem; font-size: 0.68rem; }
 
@@ -921,6 +928,8 @@ body {
     }
     .header-right {
         margin-left: auto;
+        flex-wrap: wrap;
+        justify-content: flex-end;
     }
     .workspace {
         padding: 0.65rem;

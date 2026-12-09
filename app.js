@@ -44,6 +44,8 @@ document.addEventListener('DOMContentLoaded', () => {
     let activeAnalysisId = 0;         // Prevents stale responses from overwriting newer field
     let activeAbortController = null;
     let lastGridData = null;
+    let lastWeatherData = null;
+    let lastAnalysisTime = null;
 
     const DEFAULT_HEALTH_THRESHOLDS = {
         healthy_min_ndvi: 0.60,
@@ -63,6 +65,7 @@ document.addEventListener('DOMContentLoaded', () => {
     const searchBtn = $('geo-search-btn');
     const opacitySlider = $('layer-opacity-slider');
     const opacityValText = $('opacity-val-text');
+    const downloadPdfBtn = $('download-pdf-btn');
     const layerBtns = document.querySelectorAll('.layer-btn');
 
     // ─── 4. Initialise Leaflet Map ────────────────────────────────────────────
@@ -325,6 +328,9 @@ document.addEventListener('DOMContentLoaded', () => {
 
     function setLoadingState(message) {
         lastGridData = null;
+        lastWeatherData = null;
+        lastAnalysisTime = null;
+        if (downloadPdfBtn) downloadPdfBtn.disabled = true;
         clearHeatmap();
         clearDashboardMetrics();
 
@@ -349,6 +355,9 @@ document.addEventListener('DOMContentLoaded', () => {
 
     function setErrorState(message) {
         lastGridData = null;
+        lastWeatherData = null;
+        lastAnalysisTime = null;
+        if (downloadPdfBtn) downloadPdfBtn.disabled = true;
         clearHeatmap();
         clearDashboardMetrics();
 
@@ -443,6 +452,9 @@ document.addEventListener('DOMContentLoaded', () => {
             }
 
             lastGridData = gridData;
+            lastWeatherData = weatherData;
+            lastAnalysisTime = new Date().toISOString().replace('T', ' ').slice(0, 19) + ' UTC';
+            if (downloadPdfBtn) downloadPdfBtn.disabled = false;
             clearStatusOverlay();
             renderGridHeatmap(gridData, activeLayer);
             updateDashboard(gridData, weatherData);
@@ -770,8 +782,68 @@ document.addEventListener('DOMContentLoaded', () => {
     searchBtn.addEventListener('click', geocodeSearch);
     searchInput.addEventListener('keypress', e => { if (e.key === 'Enter') geocodeSearch(); });
 
-    // ─── 20. Print ────────────────────────────────────────────────────────────
+    // ─── 20. Print & PDF Report Download ──────────────────────────────────────
     $('print-report-btn').addEventListener('click', () => window.print());
+
+    if (downloadPdfBtn) {
+        downloadPdfBtn.addEventListener('click', async () => {
+            if (!lastGridData || lastGridData.status !== 'success') {
+                setErrorState('Complete a field analysis before downloading a PDF report.');
+                return;
+            }
+            const origText = downloadPdfBtn.innerHTML;
+            downloadPdfBtn.disabled = true;
+            downloadPdfBtn.innerHTML = '⏳ Generating PDF...';
+            const alertBox = $('analysis-alert');
+
+            try {
+                const resp = await fetch('/api/generate-report', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        field: currentFarm,
+                        polygon: getActivePolygon(),
+                        analysis: lastGridData,
+                        weather: lastWeatherData,
+                        analyzed_at: lastAnalysisTime
+                    })
+                });
+
+                if (!resp.ok) {
+                    const errJson = await resp.json().catch(() => ({}));
+                    throw new Error(errJson.message || `PDF generation failed (HTTP ${resp.status})`);
+                }
+
+                const blob = await resp.blob();
+                const disp = resp.headers.get('Content-Disposition') || '';
+                const match = disp.match(/filename="?([^"]+)"?/i);
+                const filename = match ? match[1] : 'CropShield_Report.pdf';
+
+                const url = window.URL.createObjectURL(blob);
+                const a = document.createElement('a');
+                a.href = url;
+                a.download = filename;
+                document.body.appendChild(a);
+                a.click();
+                a.remove();
+                window.URL.revokeObjectURL(url);
+
+                if (alertBox && alertBox.classList.contains('error')) {
+                    alertBox.style.display = 'none';
+                }
+            } catch (e) {
+                console.error('PDF download error:', e);
+                if (alertBox) {
+                    alertBox.style.display = 'block';
+                    alertBox.className = 'analysis-alert error';
+                    alertBox.innerText = `⚠️ ${e.message || 'Failed to download PDF report.'}`;
+                }
+            } finally {
+                downloadPdfBtn.innerHTML = origText;
+                downloadPdfBtn.disabled = !(lastGridData && lastGridData.status === 'success');
+            }
+        });
+    }
 
     // ─── 21. Boot ─────────────────────────────────────────────────────────────
     refreshField();

@@ -1,16 +1,23 @@
 # CropShield - Real Sentinel-2 Multi-Spectral Analytical Engine v3.2
 # Production Real Satellite Data Provider powered by Planetary Computer STAC & Open-Meteo
 
+import io
 import math
 import os
+import re
 import threading
 import time
 import requests
 import numpy as np
 from datetime import datetime, timedelta, timezone
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from flask import Flask, request, jsonify, send_from_directory
+from flask import Flask, request, jsonify, send_from_directory, send_file
 from flask_cors import CORS
+from reportlab.lib.pagesizes import letter
+from reportlab.lib import colors
+from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle, HRFlowable, KeepTogether
+from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
+from reportlab.graphics.shapes import Drawing, Rect, Polygon as RLPolygon, String, Line
 
 app = Flask(__name__, static_folder='.', static_url_path='')
 CORS(app)
@@ -634,6 +641,356 @@ def weather_advisory():
             "soil_temperature_0_to_10cm": 24.5, "soil_moisture_0_to_10cm": 0.29
         }
     })
+
+
+def _build_health_bar_chart(healthy_pct, moderate_pct, stressed_pct):
+    """Creates a clean ReportLab vector horizontal bar chart for health distribution."""
+    d = Drawing(500, 95)
+    d.add(Rect(0, 0, 500, 95, fillColor=colors.HexColor("#f8fafc"), strokeColor=colors.HexColor("#cbd5e1"), strokeWidth=0.8, rx=4, ry=4))
+
+    rows = [
+        ("Healthy (NDVI >= 0.60)", healthy_pct, "#16a34a"),
+        ("Moderate (0.35 - 0.59)", moderate_pct, "#eab308"),
+        ("Stressed (NDVI < 0.35)", stressed_pct, "#dc2626"),
+    ]
+    bar_x = 155
+    max_bar_w = 275
+    y_positions = [65, 40, 15]
+
+    for (label, pct, hex_col), y in zip(rows, y_positions):
+        d.add(String(12, y + 4, label, fontName="Helvetica", fontSize=8.5, fillColor=colors.HexColor("#1e293b")))
+        d.add(Rect(bar_x, y, max_bar_w, 14, fillColor=colors.HexColor("#e2e8f0"), strokeColor=None, rx=2, ry=2))
+        fill_w = max(0.0, min(max_bar_w, max_bar_w * (_safe_float(pct, 0.0) / 100.0)))
+        if fill_w > 0:
+            d.add(Rect(bar_x, y, fill_w, 14, fillColor=colors.HexColor(hex_col), strokeColor=None, rx=2, ry=2))
+        d.add(String(bar_x + max_bar_w + 8, y + 4, f"{_safe_float(pct, 0.0):.1f}%", fontName="Helvetica-Bold", fontSize=8.5, fillColor=colors.HexColor("#0f172a")))
+    return d
+
+
+def _build_field_heatmap_drawing(polygon_coords, grid_matrix, bbox, grid_n):
+    """Renders the analyzed field polygon and real green/yellow/red grid cells."""
+    w, h = 500, 210
+    d = Drawing(w, h)
+    d.add(Rect(0, 0, w, h, fillColor=colors.HexColor("#0f172a"), strokeColor=colors.HexColor("#334155"), strokeWidth=1, rx=6, ry=6))
+
+    # Map area on left, legend on right
+    map_x, map_y, map_w, map_h = 18, 22, 290, 168
+    d.add(Rect(map_x, map_y, map_w, map_h, fillColor=colors.HexColor("#1e293b"), strokeColor=colors.HexColor("#475569"), strokeWidth=0.8))
+
+    min_lat = _safe_float(bbox.get("min_lat"))
+    max_lat = _safe_float(bbox.get("max_lat"))
+    min_lng = _safe_float(bbox.get("min_lng"))
+    max_lng = _safe_float(bbox.get("max_lng"))
+    lat_span = max(1e-5, max_lat - min_lat)
+    lng_span = max(1e-5, max_lng - min_lng)
+
+    pad = 14
+    draw_w = map_w - 2 * pad
+    draw_h = map_h - 2 * pad
+    cos_lat = max(0.2, math.cos(math.radians((min_lat + max_lat) / 2.0)))
+    geo_w = lng_span * cos_lat
+    geo_h = lat_span
+    scale = min(draw_w / geo_w, draw_h / geo_h)
+    offset_x = map_x + pad + (draw_w - geo_w * scale) / 2.0
+    offset_y = map_y + pad + (draw_h - geo_h * scale) / 2.0
+
+    def to_xy(lat_val, lng_val):
+        px = offset_x + (lng_val - min_lng) * cos_lat * scale
+        py = offset_y + (lat_val - min_lat) * scale
+        return px, py
+
+    step_lat = (lat_span * 0.8) / max(1, grid_n - 1) if grid_n > 1 else lat_span * 0.8
+    step_lng = (lng_span * 0.8) / max(1, grid_n - 1) if grid_n > 1 else lng_span * 0.8
+    half_lat = step_lat / 2.0
+    half_lng = step_lng / 2.0
+
+    color_map = {
+        "healthy": "#00e676",
+        "moderate": "#ffca28",
+        "stressed": "#ff5252",
+    }
+
+    for row in grid_matrix:
+        if not isinstance(row, list):
+            continue
+        for cell in row:
+            if not isinstance(cell, dict):
+                continue
+            indices = cell.get("indices") or {}
+            ndvi_val = indices.get("NDVI")
+            hc = cell.get("health_class") or classify_ndvi_health(ndvi_val)
+            if hc not in color_map:
+                continue
+            clat = _safe_float(cell.get("lat"))
+            clng = _safe_float(cell.get("lng"))
+            x0, y0 = to_xy(clat - half_lat, clng - half_lng)
+            x1, y1 = to_xy(clat + half_lat, clng + half_lng)
+            d.add(Rect(
+                x0, y0, max(2.0, x1 - x0), max(2.0, y1 - y0),
+                fillColor=colors.HexColor(color_map[hc]),
+                strokeColor=colors.HexColor("#0f172a"),
+                strokeWidth=0.5,
+            ))
+
+    # Draw polygon boundary if provided
+    if isinstance(polygon_coords, list) and len(polygon_coords) >= 3:
+        pts = []
+        for pt in polygon_coords:
+            if isinstance(pt, (list, tuple)) and len(pt) >= 2 and _is_valid_lat_lng(pt[0], pt[1]):
+                px, py = to_xy(float(pt[0]), float(pt[1]))
+                pts.extend([px, py])
+        if len(pts) >= 6:
+            d.add(RLPolygon(pts, fillColor=None, strokeColor=colors.HexColor("#ffffff"), strokeWidth=1.5))
+
+    # North indicator & bounds
+    d.add(String(map_x + map_w - 16, map_y + map_h - 14, "N^", fontName="Helvetica-Bold", fontSize=8.5, fillColor=colors.HexColor("#e2e8f0")))
+    d.add(String(map_x, 8, f"Bounds: {min_lat:.4f}..{max_lat:.4f} N, {min_lng:.4f}..{max_lng:.4f} E", fontName="Helvetica", fontSize=7, fillColor=colors.HexColor("#94a3b8")))
+
+    # Legend panel
+    lx = 325
+    d.add(String(lx, 174, "Health Classification Legend", fontName="Helvetica-Bold", fontSize=9.5, fillColor=colors.HexColor("#f8fafc")))
+    legend_items = [
+        ("#00e676", "Healthy (NDVI >= 0.60)"),
+        ("#ffca28", "Moderate (0.35 - 0.59)"),
+        ("#ff5252", "Stressed (NDVI < 0.35)"),
+        ("#1e293b", "Unrendered (Outside / Nodata)"),
+    ]
+    ly = 148
+    for hex_col, text in legend_items:
+        d.add(Rect(lx, ly, 12, 12, fillColor=colors.HexColor(hex_col), strokeColor=colors.HexColor("#cbd5e1"), strokeWidth=0.6, rx=2, ry=2))
+        d.add(String(lx + 18, ly + 3, text, fontName="Helvetica", fontSize=8, fillColor=colors.HexColor("#e2e8f0")))
+        ly -= 24
+
+    d.add(String(lx, 32, "White outline: Analyzed field boundary", fontName="Helvetica-Oblique", fontSize=7.2, fillColor=colors.HexColor("#94a3b8")))
+    return d
+
+
+def generate_crop_health_pdf(payload):
+    """Builds the CropShield PDF assessment strictly from existing analysis data."""
+    analysis = payload["analysis"]
+    field = payload.get("field") if isinstance(payload.get("field"), dict) else {}
+    polygon = payload.get("polygon") if isinstance(payload.get("polygon"), list) else []
+    weather = payload.get("weather") if isinstance(payload.get("weather"), dict) else None
+
+    scene = analysis.get("scene") or {}
+    bbox = analysis.get("bbox") or {}
+    centroid = analysis.get("centroid") or {}
+    metrics = analysis.get("metrics") or {}
+    center_indices = analysis.get("center_indices") or {}
+    zonal = analysis.get("zonal_distribution") or {}
+    grid_matrix = analysis.get("grid_matrix") or []
+    grid_n = int(analysis.get("grid_n") or len(grid_matrix) or 1)
+
+    buf = io.BytesIO()
+    doc = SimpleDocTemplate(
+        buf,
+        pagesize=letter,
+        leftMargin=48,
+        rightMargin=48,
+        topMargin=42,
+        bottomMargin=42,
+        title="CropShield — Satellite-Based Crop Health Assessment",
+    )
+
+    styles = getSampleStyleSheet()
+    title_style = ParagraphStyle(
+        "CS_Title", parent=styles["Heading1"],
+        fontName="Helvetica-Bold", fontSize=16, textColor=colors.HexColor("#14532d"),
+        spaceAfter=4,
+    )
+    subtitle_style = ParagraphStyle(
+        "CS_Subtitle", parent=styles["Normal"],
+        fontName="Helvetica", fontSize=9, textColor=colors.HexColor("#475569"),
+        spaceAfter=10,
+    )
+    h2_style = ParagraphStyle(
+        "CS_H2", parent=styles["Heading2"],
+        fontName="Helvetica-Bold", fontSize=11, textColor=colors.HexColor("#166534"),
+        spaceBefore=10, spaceAfter=5,
+    )
+    body_style = ParagraphStyle(
+        "CS_Body", parent=styles["Normal"],
+        fontName="Helvetica", fontSize=8.8, leading=12.5, textColor=colors.HexColor("#1e293b"),
+    )
+    disclaimer_style = ParagraphStyle(
+        "CS_Disclaimer", parent=styles["Normal"],
+        fontName="Helvetica-Oblique", fontSize=8, leading=11.5, textColor=colors.HexColor("#475569"),
+    )
+
+    analyzed_at = payload.get("analyzed_at") or datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+    field_name = str(field.get("name") or "Custom / Analyzed Field")
+    crop_name = str(field.get("crop") or "Not specified")
+    cloud_val = scene.get("cloud_cover")
+    cloud_str = f"{cloud_val}%" if cloud_val is not None else "Unavailable"
+    acq_date = str(scene.get("datetime") or "Unavailable")[:10]
+    platform = str(scene.get("platform") or "Sentinel-2 L2A")
+    scene_id = str(scene.get("scene_id") or "Unavailable")
+
+    story = [
+        Paragraph("CropShield — Satellite-Based Crop Health Assessment", title_style),
+        Paragraph("Generated from Sentinel-2 L2A Bottom-of-Atmosphere (BOA) Surface Reflectance", subtitle_style),
+        HRFlowable(width="100%", thickness=1, color=colors.HexColor("#bbf7d0"), spaceAfter=8),
+    ]
+
+    # A. Field Information
+    story.append(Paragraph("A. Field Information", h2_style))
+    cell_style = ParagraphStyle("CS_Cell", parent=styles["Normal"], fontName="Helvetica", fontSize=7.5, leading=9.5, textColor=colors.HexColor("#0f172a"))
+    field_rows = [
+        ["Field Name", Paragraph(field_name, cell_style), "Crop Type", Paragraph(crop_name, cell_style)],
+        ["Centroid Coordinates", f"{centroid.get('lat', '--')} N, {centroid.get('lng', '--')} E", "Analysis Date/Time", str(analyzed_at)],
+        ["Bounding Box", f"{bbox.get('min_lat', '--')}..{bbox.get('max_lat', '--')} N, {bbox.get('min_lng', '--')}..{bbox.get('max_lng', '--')} E", "Cloud Coverage", cloud_str],
+        ["Satellite Source", platform, "Acquisition Date", acq_date],
+        ["Scene Identifier", Paragraph(scene_id, cell_style), "Grid Resolution", f"{grid_n} x {grid_n} polygon-filtered"],
+    ]
+    t_field = Table(field_rows, colWidths=[95, 165, 95, 161])
+    t_field.setStyle(TableStyle([
+        ("BACKGROUND", (0, 0), (0, -1), colors.HexColor("#f0fdf4")),
+        ("BACKGROUND", (2, 0), (2, -1), colors.HexColor("#f0fdf4")),
+        ("FONTNAME", (0, 0), (0, -1), "Helvetica-Bold"),
+        ("FONTNAME", (2, 0), (2, -1), "Helvetica-Bold"),
+        ("FONTNAME", (1, 0), (1, -1), "Helvetica"),
+        ("FONTNAME", (3, 0), (3, -1), "Helvetica"),
+        ("FONTSIZE", (0, 0), (-1, -1), 8),
+        ("GRID", (0, 0), (-1, -1), 0.5, colors.HexColor("#cbd5e1")),
+        ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+        ("TOPPADDING", (0, 0), (-1, -1), 4),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
+    ]))
+    story.append(t_field)
+
+    # B. Vegetation Analysis
+    story.append(Paragraph("B. Vegetation Analysis", h2_style))
+    avg_ndvi = metrics.get("avg_ndvi", center_indices.get("NDVI", "--"))
+    ndmi_val = metrics.get("avg_ndmi", center_indices.get("NDMI", center_indices.get("NDWI", "--")))
+    mcfeeters_val = metrics.get("avg_ndwi_mcfeeters", center_indices.get("NDWI_MCFEETERS", "--"))
+    ndre_val = center_indices.get("NDRE", "--")
+    savi_val = center_indices.get("SAVI", "--")
+
+    veg_rows = [
+        ["Index", "Value", "Band Formula & Agronomic Meaning"],
+        ["Average NDVI", f"{avg_ndvi}", "(B08 - B04) / (B08 + B04): Canopy greenness, biomass, and photosynthetic vigor."],
+        ["NDMI (Moisture)", f"{ndmi_val}", "(B08 - B11) / (B08 + B11): Vegetation water content and canopy moisture stress."],
+        ["McFeeters NDWI", f"{mcfeeters_val}", "(B03 - B08) / (B03 + B08): Surface/open-water sensitivity (negative over dense foliage)."],
+        ["NDRE", f"{ndre_val}", "(B08 - B05) / (B08 + B05): Red-edge chlorophyll concentration and nitrogen status."],
+        ["SAVI", f"{savi_val}", "1.5 * (B08 - B04) / (B08 + B04 + 0.5): Soil-adjusted vegetation vigor for sparse cover."],
+    ]
+    t_veg = Table(veg_rows, colWidths=[95, 55, 366])
+    t_veg.setStyle(TableStyle([
+        ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#166534")),
+        ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
+        ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
+        ("FONTNAME", (0, 1), (0, -1), "Helvetica-Bold"),
+        ("FONTSIZE", (0, 0), (-1, -1), 8),
+        ("GRID", (0, 0), (-1, -1), 0.5, colors.HexColor("#cbd5e1")),
+        ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, colors.HexColor("#f8fafc")]),
+        ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+        ("TOPPADDING", (0, 0), (-1, -1), 4),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
+    ]))
+    story.append(t_veg)
+
+    # C. Field Health Distribution
+    story.append(Paragraph("C. Field Health Distribution", h2_style))
+    healthy_pct = zonal.get("healthy_pct", 0.0)
+    moderate_pct = zonal.get("moderate_pct", 0.0)
+    stressed_pct = zonal.get("stressed_pct", 0.0)
+    valid_cells = zonal.get("valid_cells", "--")
+    excluded_cells = zonal.get("excluded_cells", "--")
+    total_cells = zonal.get("total_cells", "--")
+
+    story.append(Paragraph(
+        f"<b>Healthy:</b> {healthy_pct}% &nbsp;|&nbsp; "
+        f"<b>Moderate:</b> {moderate_pct}% &nbsp;|&nbsp; "
+        f"<b>Stressed:</b> {stressed_pct}% &nbsp;|&nbsp; "
+        f"<b>Valid Grid Cells:</b> {valid_cells} &nbsp;|&nbsp; "
+        f"<b>Excluded Cells:</b> {excluded_cells} (of {total_cells})",
+        body_style,
+    ))
+    story.append(Spacer(1, 5))
+    story.append(_build_health_bar_chart(healthy_pct, moderate_pct, stressed_pct))
+
+    # D. Field Heatmap
+    story.append(KeepTogether([
+        Paragraph("D. Field Heatmap (Analyzed Polygon & Health Grid)", h2_style),
+        _build_field_heatmap_drawing(polygon, grid_matrix, bbox, grid_n),
+    ]))
+
+    # E. Weather Information
+    story.append(Paragraph("E. Weather Information", h2_style))
+    if weather and weather.get("status") == "success" and isinstance(weather.get("current"), dict):
+        w = weather["current"]
+        w_rows = [
+            ["Air Temperature", f"{w.get('temperature_2m', '--')} C", "Relative Humidity", f"{w.get('relative_humidity_2m', '--')}%"],
+            ["Soil Moisture (0-10cm)", f"{w.get('soil_moisture_0_to_10cm', '--')} m3/m3", "Precipitation", f"{w.get('precipitation', '--')} mm"],
+            ["Wind Speed (10m)", f"{w.get('wind_speed_10m', '--')} km/h", "Soil Temp (0-10cm)", f"{w.get('soil_temperature_0_to_10cm', '--')} C"],
+        ]
+        t_w = Table(w_rows, colWidths=[115, 145, 115, 141])
+        t_w.setStyle(TableStyle([
+            ("BACKGROUND", (0, 0), (0, -1), colors.HexColor("#eff6ff")),
+            ("BACKGROUND", (2, 0), (2, -1), colors.HexColor("#eff6ff")),
+            ("FONTNAME", (0, 0), (0, -1), "Helvetica-Bold"),
+            ("FONTNAME", (2, 0), (2, -1), "Helvetica-Bold"),
+            ("FONTSIZE", (0, 0), (-1, -1), 8),
+            ("GRID", (0, 0), (-1, -1), 0.5, colors.HexColor("#cbd5e1")),
+            ("TOPPADDING", (0, 0), (-1, -1), 4),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
+        ]))
+        story.append(t_w)
+    else:
+        story.append(Paragraph(
+            "Weather data was unavailable at the time of this analysis. No weather measurements were invented or substituted.",
+            body_style,
+        ))
+
+    # F. Disclaimer
+    story.append(Paragraph("F. Disclaimer", h2_style))
+    story.append(Paragraph(
+        "The NDVI-based health categories (Healthy, Moderate, Stressed) shown in this report are approximate indicators "
+        "of vegetation condition derived from Sentinel-2 surface reflectance. Satellite spectral indices alone cannot "
+        "diagnose plant diseases, identify specific pests, or determine exact crop yield. Always verify field conditions "
+        "with on-site agronomic inspection before making treatment decisions.",
+        disclaimer_style,
+    ))
+
+    doc.build(story)
+    buf.seek(0)
+    return buf
+
+
+@app.route('/api/generate-report', methods=['POST'])
+def generate_report():
+    """Generates a downloadable PDF report from an existing successful analysis."""
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict):
+        return jsonify({"status": "error", "message": "Invalid JSON request body"}), 400
+
+    analysis = payload.get("analysis")
+    if not isinstance(analysis, dict) or analysis.get("status") != "success":
+        return jsonify({"status": "error", "message": "A valid successful analysis result is required"}), 400
+
+    required_sections = ("scene", "zonal_distribution", "grid_matrix")
+    if any(not isinstance(analysis.get(k), (dict, list)) for k in required_sections):
+        return jsonify({"status": "error", "message": "Analysis payload is missing required fields"}), 400
+
+    if not analysis.get("grid_matrix"):
+        return jsonify({"status": "error", "message": "Analysis grid_matrix cannot be empty"}), 400
+
+    try:
+        pdf_buf = generate_crop_health_pdf(payload)
+        field = payload.get("field") if isinstance(payload.get("field"), dict) else {}
+        raw_name = str(field.get("name") or "Field")
+        slug = re.sub(r"[^A-Za-z0-9_-]+", "_", raw_name).strip("_")[:40] or "Field"
+        date_part = str((analysis.get("scene") or {}).get("datetime") or datetime.now(timezone.utc).strftime("%Y-%m-%d"))[:10]
+        filename = f"CropShield_Report_{slug}_{date_part}.pdf"
+        return send_file(
+            pdf_buf,
+            mimetype="application/pdf",
+            as_attachment=True,
+            download_name=filename,
+        )
+    except Exception as e:
+        print(f"PDF generation error: {e}")
+        return jsonify({"status": "error", "message": "Failed to generate PDF report"}), 500
 
 if __name__ == "__main__":
     print("CropShield Real Satellite Server v3.2 -> http://127.0.0.1:8000")
